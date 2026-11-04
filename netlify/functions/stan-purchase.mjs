@@ -13,8 +13,8 @@
 //
 // Environment variables (Netlify > Site configuration > Environment variables):
 //   STAN_WEBHOOK_SECRET   long random string; must match ?key= in the Zap URL (required)
-//   STAN_PRODUCT_MATCH    only save purchases whose product contains this text,
-//                         e.g. "Simulator" (optional; blank = every purchase)
+//   STAN_PRODUCT_MATCH    when the Zap sends a product, only save purchases whose
+//                         product contains this text, e.g. "Simulator" (optional)
 
 import { addBuyer, cleanEmail, looksLikeEmail } from "../lib/buyers.js";
 import { safeEqual } from "../lib/codes.js";
@@ -67,7 +67,9 @@ export default async (request) => {
   }
 
   const match = env("STAN_PRODUCT_MATCH").toLowerCase();
-  if (match && !product.toLowerCase().includes(match)) {
+  // Stan's "New Customer" trigger doesn't include the product, so only filter
+  // when one was sent. Otherwise filter with the trigger's Product option in Zapier.
+  if (match && product && !product.toLowerCase().includes(match)) {
     console.log(`stan-purchase: skipped a purchase of "${product || "(no product)"}"`);
     return new Response("Skipped", { status: 200 });
   }
