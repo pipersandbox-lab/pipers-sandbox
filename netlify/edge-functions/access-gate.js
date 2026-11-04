@@ -21,9 +21,12 @@
 //   PRODUCT_MATCH   only payments whose description contains this text count at /claim (optional)
 //   ACCESS_DAYS     days of access from the purchase date for /claim (optional; blank = never expires)
 //
-// /claim lets a buyer type the email they paid with. If Stripe has a successful,
-// unrefunded payment for that email, they get a code tied to that email and are
-// signed in, subject to the same device limit.
+//   STAN_WEBHOOK_SECRET  turns on Stan Store purchases sent by Zapier (see netlify/functions/stan-purchase.mjs)
+//
+// /claim lets a buyer type the email they paid with. If that email is on the
+// buyers list (Stan purchases sent by Zapier, or free access added at /admin),
+// or Stripe has a successful, unrefunded payment for it, they get a code tied to
+// that email and are signed in, subject to the same device limit.
 //
 // Each browser gets its own random device cookie. The first MAX_DEVICES browsers
 // to use a code are remembered in Netlify Blobs; any other browser is refused
@@ -31,6 +34,7 @@
 
 import { getStore } from "@netlify/blobs";
 import { checkCode, makeCode, safeEqual } from "../lib/codes.js";
+import { addBuyer, cleanEmail, findBuyer, looksLikeEmail, removeBuyer } from "../lib/buyers.js";
 
 export { checkCode, makeCode };
 
@@ -140,6 +144,7 @@ async function findPurchase(stripeKey, email) {
 }
 
 // Same email always gives the same code, so a buyer can claim again on their second device.
+// `charge` only needs `created` (seconds), used for ACCESS_DAYS.
 async function codeForEmail(secret, email, charge) {
   const letters = email.split("@")[0].toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 12) || "BUYER";
   const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(email)));
@@ -175,15 +180,24 @@ ${error}
 async function claim(request, secret, revoked) {
   if (request.method !== "POST") return claimPage(null);
   const form = await request.formData();
-  const email = String(form.get("email") ?? "").trim().toLowerCase();
+  const email = cleanEmail(form.get("email"));
   const stripeKey = env("STRIPE_SECRET_KEY");
-  if (!stripeKey) return claimPage("setup", email);
-  let charge;
+  const stanOn = Boolean(env("STAN_WEBHOOK_SECRET"));
+  let charge = null;
   try {
-    charge = await findPurchase(stripeKey, email);
+    const buyer = await findBuyer(email);
+    if (buyer) charge = { created: Math.floor(Date.parse(buyer.added) / 1000) };
   } catch (err) {
-    console.error("access-gate: purchase lookup failed", err);
-    return claimPage("error", email);
+    console.error("access-gate: buyers list lookup failed", err);
+  }
+  if (!charge && !stripeKey && !stanOn) return claimPage("setup", email);
+  if (!charge && stripeKey) {
+    try {
+      charge = await findPurchase(stripeKey, email);
+    } catch (err) {
+      console.error("access-gate: purchase lookup failed", err);
+      return claimPage("error", email);
+    }
   }
   if (!charge) {
     console.log("access-gate: no matching purchase for a claim");
@@ -277,8 +291,21 @@ async function adminPage(request, secret) {
     name = String(form.get("name") ?? "");
     expiry = String(form.get("expiry") ?? "");
     const resetCode = String(form.get("reset") ?? "").trim().toUpperCase();
+    const freeEmail = cleanEmail(form.get("free_email"));
+    const freeAction = String(form.get("free_action") ?? "");
     if (!safeEqual(String(form.get("password") ?? ""), adminPassword)) {
       error = "Wrong admin password.";
+    } else if (freeAction) {
+      if (!looksLikeEmail(freeEmail)) {
+        error = "Enter a valid email address.";
+      } else if (freeAction === "remove") {
+        await removeBuyer(freeEmail);
+        result = `<div class="result"><p><code>${escapeHtml(freeEmail)}</code> was removed. Anyone already signed in with it stays signed in until you add their code to REVOKED_CODES.</p></div>`;
+      } else {
+        await addBuyer(freeEmail, { source: "admin" });
+        const claimLink = `${new URL(request.url).origin}/claim`;
+        result = `<div class="result"><p><code>${escapeHtml(freeEmail)}</code> can now get in. Send them <code>${escapeHtml(claimLink)}</code> and tell them to enter that email.</p></div>`;
+      }
     } else if (resetCode) {
       await deviceStore().delete(resetCode);
       result = `<div class="result"><p>Devices reset for <code>${escapeHtml(resetCode)}</code>. The next ${maxDevices()} browsers to use it will be allowed.</p></div>`;
@@ -295,9 +322,20 @@ async function adminPage(request, secret) {
 
   return page(
     "Admin - Access codes",
-    `<h1>Make an access code</h1>
-<p>Create one code per customer. You can switch a code off later by adding its name or code to REVOKED_CODES in Netlify.</p>
+    `<h1>Give access by email</h1>
+<p>For giveaways, comped teachers, or a buyer the automatic check missed. They go to /claim and enter this email, the same way buyers do.</p>
 ${error ? `<div class="error">${error}</div>` : ""}
+${result}
+<form method="POST" action="/admin">
+<label for="free-password">Admin password</label>
+<input id="free-password" name="password" type="password" required />
+<label for="free_email">Their email</label>
+<input id="free_email" name="free_email" type="email" required />
+<button type="submit" name="free_action" value="add">Give access</button>
+<button type="submit" name="free_action" value="remove" style="background:#fff;color:#2F2F2F;border:2px solid #D9D3C7">Remove access</button>
+</form>
+<h1 style="margin-top:32px">Make an access code</h1>
+<p>Create one code per customer. You can switch a code off later by adding its name or code to REVOKED_CODES in Netlify.</p>
 <form method="POST" action="/admin">
 <label for="password">Admin password</label>
 <input id="password" name="password" type="password" required />
@@ -307,7 +345,6 @@ ${error ? `<div class="error">${error}</div>` : ""}
 <input id="expiry" name="expiry" type="date" value="${escapeHtml(expiry)}" />
 <button type="submit">Make code</button>
 </form>
-${result}
 <h1 style="margin-top:32px">Reset devices</h1>
 <p>Each code works in ${maxDevices()} browsers. If a customer gets a new phone or computer, reset their code here.</p>
 <form method="POST" action="/admin">
@@ -374,4 +411,4 @@ export default async (request, context) => {
   return lockedPage(null, url.pathname + url.search);
 };
 
-export const config = { path: "/*", excludedPath: ["/stripe-webhook"] };
+export const config = { path: "/*", excludedPath: ["/stripe-webhook", "/stan-purchase"] };

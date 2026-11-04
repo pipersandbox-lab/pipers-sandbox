@@ -26,6 +26,20 @@ Buyers go to `https://<your-site>/claim` and type the email they paid with. The 
 2. Add it in Netlify as `STRIPE_SECRET_KEY`, then redeploy. `PRODUCT_MATCH` and `ACCESS_DAYS` (below) also apply here.
 3. In Stan Store, add the claim link to the product's purchase confirmation.
 
+## Stan Store purchases (through Zapier)
+
+Stan takes payments itself, so Stan sales never show up in Stripe. A Zap sends each Stan purchase to the site instead, and the buyer then gets in by typing that email at `/claim`.
+
+1. In Netlify, add `STAN_WEBHOOK_SECRET`: a long random string (letters and numbers only). Optionally add `STAN_PRODUCT_MATCH` (for example `Simulator`) so purchases of other Stan products don't count. Then redeploy.
+2. In Zapier, make a Zap:
+   - Trigger: **Stan** > **New Customer Purchase**.
+   - Action: **Webhooks by Zapier** > **POST**.
+     - URL: `https://<your-site>/stan-purchase?key=<your STAN_WEBHOOK_SECRET>`
+     - Payload type: `json`
+     - Data: `email` = the customer's email from the Stan step, `product` = the product name from the Stan step.
+3. Test the Zap. Netlify's function logs (**Logs > Functions > stan-purchase**) should say `saved a buyer`.
+4. Buyers who paid before the Zap existed: add them at `/admin` under **Give access by email**.
+
 ## Optional: email codes automatically (Stripe webhook + Resend)
 
 1. Sign up at resend.com, add and verify your domain, and create an API key.
@@ -39,6 +53,10 @@ Buyers go to `https://<your-site>/claim` and type the email they paid with. The 
 4. Make a real purchase, then refund it. Netlify's function logs (**Logs > Functions > stripe-webhook**) show each payment's description and whether an email was sent.
 
 ## Giving someone access by hand
+
+Easiest: at `/admin`, use **Give access by email**. They then enter that email at `/claim`, the same way buyers do. **Remove access** takes an email off the list.
+
+Or make a personal code:
 
 1. Go to `https://<your-site>/admin`, enter the admin password, the customer's name, and an optional expiry date.
 2. Send them the link it gives you, such as `https://<your-site>/?code=MARIA-20271231-XXXXXXXXXXXX`. Opening the link signs them in on that browser. They can also type the code on the lock screen.
