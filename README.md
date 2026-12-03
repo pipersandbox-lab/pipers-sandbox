@@ -52,6 +52,14 @@ Stan takes payments itself, so Stan sales never show up in Stripe. A Zap sends e
    - `ACCESS_DAYS` (optional): how many days a code works. Leave it out for lifetime access.
 4. Make a real purchase, then refund it. Netlify's function logs (**Logs > Functions > stripe-webhook**) show each payment's description and whether an email was sent.
 
+## Nobody gets stranded: trial pass and the waiting list
+
+If a buyer types an email at `/claim` that we can't match (the Zap missed their purchase, a typo, they paid with another email), they are **not refused**. They get a `GRACE_DAYS` trial pass (default 3 days; set `GRACE_DAYS` to `0` to refuse instead) and their email is saved to a list. One email gets one pass, which is never renewed.
+
+Every day, open `/admin`, enter the password under **People who couldn't get in**, and press **Show who is waiting**. If they are real buyers, press **Approve everyone on the list**. They then get in with their email, with no trial limit.
+
+If the Zap works, this list stays empty. People appearing on it right after purchases means the Zap is broken: check the Zap's history in Zapier and **Logs > Functions > stan-purchase** in Netlify.
+
 ## Giving someone access by hand
 
 Easiest: at `/admin`, use **Give access by email**. They then enter that email at `/claim`, the same way buyers do. **Remove access** takes an email off the list.

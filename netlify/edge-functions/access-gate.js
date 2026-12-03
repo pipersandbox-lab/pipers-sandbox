@@ -22,11 +22,17 @@
 //   ACCESS_DAYS     days of access from the purchase date for /claim (optional; blank = never expires)
 //
 //   STAN_WEBHOOK_SECRET  turns on Stan Store purchases sent by Zapier (see netlify/functions/stan-purchase.mjs)
+//   GRACE_DAYS      days of trial access for an email /claim can't find (optional, default 3; 0 = refuse instead)
 //
 // /claim lets a buyer type the email they paid with. If that email is on the
 // buyers list (Stan purchases sent by Zapier, or free access added at /admin),
 // or Stripe has a successful, unrefunded payment for it, they get a code tied to
 // that email and are signed in, subject to the same device limit.
+//
+// If /claim can't find the email (the Zap missed a purchase, a typo, a different
+// email), the visitor is NOT stranded: they get a GRACE_DAYS trial pass and the
+// email is saved to a list at /admin so the owner can approve it. One email gets
+// one trial pass; it is never renewed.
 //
 // Each browser gets its own random device cookie. The first MAX_DEVICES browsers
 // to use a code are remembered in Netlify Blobs; any other browser is refused
@@ -35,6 +41,7 @@
 import { getStore } from "@netlify/blobs";
 import { checkCode, makeCode, safeEqual } from "../lib/codes.js";
 import { addBuyer, cleanEmail, findBuyer, looksLikeEmail, removeBuyer } from "../lib/buyers.js";
+import { clearMiss, listMisses, recordMiss } from "../lib/pending.js";
 
 export { checkCode, makeCode };
 
@@ -156,9 +163,8 @@ async function codeForEmail(secret, email, charge) {
 }
 
 const CLAIM_MESSAGES = {
-  notfound: "We couldn't find a purchase for that email. Use the same email you entered at checkout, or contact help@piperssandbox.com.",
-  error: "We couldn't check your purchase right now. Please try again in a minute.",
-  setup: "Purchase checking isn't set up yet. Please contact help@piperssandbox.com.",
+  notfound: "We couldn't find a purchase for that email. Use the same email you entered at checkout, or email help@piperssandbox.com and we'll get you in.",
+  ended: "Your trial pass has ended and we still can't find a purchase for that email. Email help@piperssandbox.com from the address you paid with and we'll get you in.",
 };
 
 function claimPage(reason, email = "") {
@@ -177,12 +183,37 @@ ${error}
   );
 }
 
+const graceDays = () => {
+  const raw = env("GRACE_DAYS");
+  return raw === "" ? 3 : Math.max(0, Math.floor(Number(raw)) || 0);
+};
+
+// A short trial pass for an email we couldn't match. Returns a code, or null
+// when trial passes are off or this email's pass has already run out.
+async function graceCode(secret, email) {
+  const days = graceDays();
+  if (days === 0 || !looksLikeEmail(email)) return null;
+  let entry;
+  try {
+    entry = await recordMiss(email);
+  } catch (err) {
+    // Storage trouble must not strand a buyer: give them the pass anyway.
+    console.error("access-gate: could not save a pending claim", err);
+    entry = { first: new Date().toISOString() };
+  }
+  const end = new Date(Date.parse(entry.first) + days * 86400000);
+  if (end.getTime() < Date.now()) return null;
+  const letters = email.split("@")[0].toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 10) || "BUYER";
+  const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(email)));
+  const suffix = [...hash.slice(0, 2)].map((b) => b.toString(16).padStart(2, "0")).join("").toUpperCase();
+  return makeCode(secret, "TRIAL" + letters + suffix, end.toISOString().slice(0, 10));
+}
+
 async function claim(request, secret, revoked) {
   if (request.method !== "POST") return claimPage(null);
   const form = await request.formData();
   const email = cleanEmail(form.get("email"));
   const stripeKey = env("STRIPE_SECRET_KEY");
-  const stanOn = Boolean(env("STAN_WEBHOOK_SECRET"));
   let charge = null;
   try {
     const buyer = await findBuyer(email);
@@ -190,20 +221,19 @@ async function claim(request, secret, revoked) {
   } catch (err) {
     console.error("access-gate: buyers list lookup failed", err);
   }
-  if (!charge && !stripeKey && !stanOn) return claimPage("setup", email);
   if (!charge && stripeKey) {
     try {
       charge = await findPurchase(stripeKey, email);
     } catch (err) {
       console.error("access-gate: purchase lookup failed", err);
-      return claimPage("error", email);
     }
   }
-  if (!charge) {
-    console.log("access-gate: no matching purchase for a claim");
-    return claimPage("notfound", email);
-  }
-  return unlock(request, secret, revoked, await codeForEmail(secret, email, charge), "/");
+  if (charge) return unlock(request, secret, revoked, await codeForEmail(secret, email, charge), "/");
+
+  console.log("access-gate: no matching purchase for a claim; offering a trial pass");
+  const trial = await graceCode(secret, email);
+  if (trial) return unlock(request, secret, revoked, trial, "/");
+  return claimPage(looksLikeEmail(email) ? "ended" : "notfound", email);
 }
 
 const escapeHtml = (s) =>
@@ -293,8 +323,33 @@ async function adminPage(request, secret) {
     const resetCode = String(form.get("reset") ?? "").trim().toUpperCase();
     const freeEmail = cleanEmail(form.get("free_email"));
     const freeAction = String(form.get("free_action") ?? "");
+    const pendingAction = String(form.get("pending_action") ?? "");
     if (!safeEqual(String(form.get("password") ?? ""), adminPassword)) {
       error = "Wrong admin password.";
+    } else if (pendingAction) {
+      let misses = [];
+      try {
+        misses = await listMisses();
+        if (pendingAction === "approve") {
+          for (const m of misses) {
+            await addBuyer(m.email, { source: "admin-approved" });
+            await clearMiss(m.email);
+          }
+        }
+      } catch (err) {
+        console.error("access-gate: pending list failed", err);
+        error = "Couldn't read the list. Try again in a minute.";
+      }
+      if (!error) {
+        const rows = misses
+          .map((m) => `<li><code>${escapeHtml(m.email)}</code> &middot; ${m.attempts} ${m.attempts === 1 ? "try" : "tries"} &middot; first ${escapeHtml(m.first.slice(0, 16).replace("T", " "))} UTC</li>`)
+          .join("");
+        result = !misses.length
+          ? `<div class="result"><p>Nobody is waiting.</p></div>`
+          : pendingAction === "approve"
+            ? `<div class="result"><p><strong>${misses.length} approved.</strong> They now get in with their email at /claim, with no trial limit:</p><ul style="margin:8px 0 0 18px">${rows}</ul></div>`
+            : `<div class="result"><p><strong>${misses.length} waiting.</strong> Each got a ${graceDays()}-day trial pass:</p><ul style="margin:8px 0 0 18px">${rows}</ul></div>`;
+      }
     } else if (freeAction) {
       if (!looksLikeEmail(freeEmail)) {
         error = "Enter a valid email address.";
@@ -322,10 +377,18 @@ async function adminPage(request, secret) {
 
   return page(
     "Admin - Access codes",
-    `<h1>Give access by email</h1>
-<p>For giveaways, comped teachers, or a buyer the automatic check missed. They go to /claim and enter this email, the same way buyers do.</p>
+    `<h1>People who couldn't get in</h1>
+<p>Anyone who typed an email at /claim that we couldn't match gets a ${graceDays()}-day trial pass and shows up here. Check this list each day. If they are real buyers, approve them.</p>
 ${error ? `<div class="error">${error}</div>` : ""}
 ${result}
+<form method="POST" action="/admin">
+<label for="pending-password">Admin password</label>
+<input id="pending-password" name="password" type="password" required />
+<button type="submit" name="pending_action" value="show">Show who is waiting</button>
+<button type="submit" name="pending_action" value="approve" style="background:#fff;color:#2F2F2F;border:2px solid #D9D3C7">Approve everyone on the list</button>
+</form>
+<h1 style="margin-top:32px">Give access by email</h1>
+<p>For giveaways, comped teachers, or a buyer the automatic check missed. They go to /claim and enter this email, the same way buyers do.</p>
 <form method="POST" action="/admin">
 <label for="free-password">Admin password</label>
 <input id="free-password" name="password" type="password" required />
